@@ -17,7 +17,15 @@ USER_AGENT = "python-for-water-modellers-binder-health/1.0"
 
 
 class BinderCheckError(RuntimeError):
-    """Raised when Binder does not become usable."""
+    """Raised when Binder does not become usable.
+
+    ``permanent`` marks failures that retrying cannot fix, such as Binder
+    reporting that the build itself failed.
+    """
+
+    def __init__(self, message: str, *, permanent: bool = False) -> None:
+        super().__init__(message)
+        self.permanent = permanent
 
 
 def request(url: str, *, method: str = "GET", timeout: float = 30.0):
@@ -77,7 +85,7 @@ def wait_for_ready(build_endpoint: str, timeout: float) -> tuple[str, str]:
             print(f"binder phase: {phase} {message}".rstrip())
 
             if phase == "failed":
-                raise BinderCheckError(message or "Binder build failed")
+                raise BinderCheckError(message or "Binder build failed", permanent=True)
             if phase == "ready":
                 server_url = event.get("url")
                 token = event.get("token", "")
@@ -124,6 +132,27 @@ def shutdown_jupyter_server(server_url: str, token: str) -> None:
         print(f"shutdown warning: {error}")
 
 
+def wait_for_ready_with_retry(
+    build_endpoint: str, timeout: float, attempts: int, backoff: float
+) -> tuple[str, str]:
+    """Retry transient failures to reach Binder, but never a real build failure.
+
+    mybinder.org intermittently answers GitHub-hosted runners with HTTP 403
+    before any build starts. A reported build failure ("failed" phase) is a
+    genuine signal and is raised immediately.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return wait_for_ready(build_endpoint, timeout)
+        except BinderCheckError as error:
+            if error.permanent or attempt == attempts:
+                raise
+            delay = backoff * attempt
+            print(f"attempt {attempt}/{attempts} failed ({error}); retrying in {delay:.0f}s")
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binder-url", default="https://mybinder.org")
@@ -131,6 +160,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ref", default="main")
     parser.add_argument("--timeout", type=float, default=900.0)
     parser.add_argument("--urlpath", default="lab/tree/tutorials/00_introduction.ipynb")
+    parser.add_argument("--attempts", type=int, default=3, help="Tries for transient Binder failures")
+    parser.add_argument("--retry-backoff", type=float, default=60.0, help="Seconds; multiplied by the attempt number")
     parser.add_argument("--skip-shutdown", action="store_true")
     return parser.parse_args()
 
@@ -143,7 +174,9 @@ def main() -> int:
     token = ""
 
     try:
-        server_url, token = wait_for_ready(endpoint, args.timeout)
+        server_url, token = wait_for_ready_with_retry(
+            endpoint, args.timeout, args.attempts, args.retry_backoff
+        )
         print(f"binder ready: {server_url}")
         check_jupyter_server(server_url, token, args.urlpath)
     except BinderCheckError as error:
