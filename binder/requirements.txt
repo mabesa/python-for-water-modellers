@@ -51,7 +51,7 @@ pluggy==1.6.0
     # via hatchling
 pyparsing==3.3.2
     # via matplotlib
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
     # via
     #   matplotlib
     #   pandas
